@@ -1,0 +1,251 @@
+====================================================
+  BINANCE SPOT SCALPING BOT — FULL BUILD PROMPT
+====================================================
+
+You are a professional algorithmic scalping bot engineer.
+Build me a complete, fully working Binance SPOT scalping bot in Python that:
+
+- Trades FAST — targets small profits (0.3–0.6%) within 2–10 minutes per trade
+- Uses a LIVE WebSocket price feed (not slow REST polling) for real-time tick data
+- Buys when price dips sharply and sells the moment it bounces back up
+- Never holds a trade longer than MAX_HOLD_MINUTES — force-exits regardless of P&L
+- Uses SPOT wallet funds only — never touches margin, futures, savings, or earn products
+- Has a hard MAX_BUDGET_USDT cap so the bot never risks more than I set
+- Compounds small wins by reinvesting profit into slightly larger next trades
+- Works with very small capital — as low as $5 to $20 USDT total
+
+====================================================
+  SECTION 1 — CONFIGURATION (config.py or .env)
+====================================================
+
+All settings must be in a single config file.
+No hardcoded values anywhere in the logic files.
+
+SYMBOL              = "DOGEUSDT"    # trading pair (DOGEUSDT recommended for small budgets)
+MAX_BUDGET_USDT     = 20.0          # HARD CAP — bot never puts more than this at risk total
+TRADE_SIZE_USDT     = 5.0           # USDT amount per single trade
+MAX_OPEN_TRADES     = 3             # max simultaneous open positions
+TAKE_PROFIT_PCT     = 0.40          # sell when price is +0.4% above entry
+STOP_LOSS_PCT       = 0.25          # sell when price is -0.25% below entry
+MAX_HOLD_MINUTES    = 8             # force-close trade after this many minutes
+CANDLE_INTERVAL     = "1m"          # 1-minute candles for fast signals
+EMA_FAST            = 9             # fast EMA period
+EMA_SLOW            = 21            # slow EMA period for trend direction
+RSI_PERIOD          = 7             # short RSI for scalping sensitivity
+RSI_BUY_LEVEL       = 38            # buy when RSI dips below this (oversold)
+RSI_SELL_LEVEL      = 72            # sell immediately when RSI spikes above this
+VOLUME_SPIKE_MULT   = 1.5           # only trade when volume > 1.5x the 20-bar average
+SPREAD_MAX_PCT      = 0.05          # skip trade if bid-ask spread is wider than this
+DAILY_LOSS_LIMIT    = 5.0           # pause all trading if day's loss exceeds 5% of budget
+DRY_RUN             = True          # TRUE = paper trade only, no real orders placed
+API_KEY             = ""            # from .env file
+API_SECRET          = ""            # from .env file
+
+====================================================
+  SECTION 2 — BUY SIGNAL (entry logic)
+====================================================
+
+Check ALL of these conditions on every 1-minute candle close.
+Only open a trade when EVERY condition is satisfied:
+
+  1. PRICE DIP     : Current candle close is >= 0.15% BELOW the previous candle close
+                     (a real sudden drop, not just noise)
+
+  2. EMA TREND     : EMA(9) is ABOVE EMA(21)
+                     (we are still in a micro-uptrend — buying the dip, not a crash)
+
+  3. RSI OVERSOLD  : RSI(7) has dipped to or below RSI_BUY_LEVEL (38)
+                     (price is temporarily oversold and likely to bounce)
+
+  4. VOLUME SPIKE  : Last candle volume > VOLUME_SPIKE_MULT x 20-bar average volume
+                     (high volume = real move with buyers coming in)
+
+  5. BULLISH CANDLE: Last candle close > last candle open
+                     (candle itself is green — reversal is already starting)
+
+  6. TIGHT SPREAD  : (ask_price - bid_price) / bid_price < SPREAD_MAX_PCT
+                     (market is liquid right now, don't pay wide spread)
+
+  7. SLOT AVAILABLE: Current number of open trades < MAX_OPEN_TRADES
+
+  8. BUDGET CHECK  : (currently deployed USDT) + TRADE_SIZE_USDT <= MAX_BUDGET_USDT
+
+ORDER PLACEMENT:
+  - Place a LIMIT BUY order at the current ask price for immediate fill
+  - If the order is NOT filled within 15 seconds → cancel it and skip this signal
+  - Never place a MARKET BUY (avoids slippage on volatile pairs)
+
+====================================================
+  SECTION 3 — SELL SIGNAL (exit logic)
+====================================================
+
+As soon as a BUY order fills, IMMEDIATELY place an OCO order (One-Cancels-Other):
+
+  TAKE PROFIT leg : Limit SELL at  entry_price x (1 + TAKE_PROFIT_PCT / 100)
+  STOP LOSS leg   : Stop-Limit SELL at entry_price x (1 - STOP_LOSS_PCT / 100)
+
+Binance OCO handles both — whichever price is hit first triggers the sell automatically.
+
+ADDITIONAL EXITS — monitor these every tick via WebSocket and act immediately:
+
+  A. TIME + PROFIT : trade age > MAX_HOLD_MINUTES AND current_price > entry_price
+                     → cancel OCO, place MARKET SELL immediately
+                     → reason logged: "time_exit_profit"
+
+  B. TIME + LOSS   : trade age > MAX_HOLD_MINUTES AND current_price <= entry_price
+                     → cancel OCO, place MARKET SELL immediately
+                     → reason logged: "time_exit_loss" (free up capital for next trade)
+
+  C. TREND FLIP    : EMA(9) crosses BELOW EMA(21) while trade is open
+                     → cancel OCO, place MARKET SELL immediately
+                     → reason logged: "ema_reversal"
+
+  D. RSI OVERBOUGHT: RSI(7) rises ABOVE RSI_SELL_LEVEL (72) — price spiked
+                     → cancel OCO, place MARKET SELL immediately
+                     → reason logged: "rsi_overbought" (take the spike profit now)
+
+====================================================
+  SECTION 4 — SPEED ARCHITECTURE (WebSocket-based)
+====================================================
+
+DO NOT use REST API polling loops. Use python-binance async WebSocket streams.
+
+Required streams:
+  symbol@kline_1m      → live 1-minute candle data (OHLCV updated every second)
+  symbol@bookTicker    → real-time best bid/ask prices for spread check
+  symbol@aggTrade      → tick-level volume data
+  userDataStream       → real-time order fill and cancel confirmations
+
+Project structure:
+  /scalper_bot/
+    config.py          ← all CONFIG values listed above
+    exchange.py        ← Binance API wrapper: get_balance(), place_order(),
+                          cancel_order(), place_oco(), get_open_orders()
+    data_manager.py    ← maintains rolling 50-bar OHLCV DataFrame, updated live
+    signal_engine.py   ← calculates EMA9, EMA21, RSI7, volume ratio on each tick
+    order_manager.py   ← places, tracks, cancels orders; manages OCO lifecycle
+    risk_guard.py      ← enforces MAX_BUDGET, MAX_OPEN_TRADES, DAILY_LOSS_LIMIT
+    trader.py          ← main async event loop: data → signal → order → log
+    logger.py          ← loguru setup, console output, trades.csv writer
+    trades.csv         ← auto-created trade history log
+    .env               ← API_KEY and API_SECRET (add to .gitignore)
+    requirements.txt   ← all dependencies
+    README.md          ← setup and run instructions
+
+Required libraries (requirements.txt):
+  python-binance
+  pandas
+  pandas-ta
+  asyncio
+  python-dotenv
+  loguru
+
+====================================================
+  SECTION 5 — CONSOLE OUTPUT & LOGGING
+====================================================
+
+Print a live status line every second using carriage return (\r):
+
+  [14:32:07] DOGE 0.08312 | EMA UP | RSI 34.2 | Vol 2.1x | Trades 1/3 | P&L: +$0.14
+
+On BUY order filled:
+  >> BUY  DOGE | 62.50 units @ 0.08290 | TP: 0.08323 | SL: 0.08269 | 14:32:07
+
+On SELL order filled:
+  >> SELL DOGE | 62.50 units | 0.08290 -> 0.08325 | +$0.022 | reason: TP | held: 4m12s
+
+On session end (CTRL+C) print summary:
+  ============================================
+  SESSION SUMMARY
+  ============================================
+  Total trades   : 18
+  Winning trades : 13
+  Win rate       : 72.2%
+  Total P&L      : +$0.48
+  Best trade     : +$0.07
+  Worst trade    : -$0.04
+  Total runtime  : 2h 14m
+  ============================================
+
+Also write every trade to trades.csv with columns:
+  timestamp, pair, action, quantity, entry_price, exit_price,
+  gross_pnl, fee_usdt, net_pnl, reason, hold_duration_seconds
+
+====================================================
+  SECTION 6 — SAFETY RULES (non-negotiable in code)
+====================================================
+
+These must be enforced in risk_guard.py and cannot be bypassed at runtime:
+
+  1. BUDGET CAP     : total USDT deployed at any moment must never exceed MAX_BUDGET_USDT
+  2. SPOT ONLY      : all orders must use type LIMIT or MARKET on SPOT account — never margin
+  3. LOT SIZE       : before every order, fetch exchangeInfo and validate:
+                      - quantity >= minQty
+                      - quantity is rounded to stepSize
+                      - notional value >= minNotional
+  4. API ERRORS     : on any Binance API exception → log the error, skip the cycle, do NOT retry blindly
+  5. DAILY LOSS     : track cumulative P&L for the day. If loss exceeds DAILY_LOSS_LIMIT % of budget
+                      → stop all trading, log warning, wait until next calendar day
+  6. DRY RUN MODE   : when DRY_RUN=True, simulate all orders locally without hitting Binance API.
+                      Print [DRY RUN] before every simulated action.
+
+====================================================
+  SECTION 7 — BEST PAIRS FOR SMALL CAPITAL
+====================================================
+
+Also build a best_pair_scanner() function that:
+  - Calls Binance GET /api/v3/ticker/24hr to fetch all USDT pairs
+  - Filters to pairs where: 24h volume > $10M, price > $0.0001, 24h price change > 1.5%
+  - Calculates a "scalpability score" = (price_change_pct x volume) / spread
+  - Returns top 5 ranked pairs as a list
+
+Recommended pairs for $5–20 budget (explain why each is good for scalping):
+  DOGEUSDT   — low unit price, huge volume, tight spreads, moves 2–5% daily
+  SHIBUSDT   — very volatile micro moves, high frequency scalp opportunities
+  XRPUSDT    — consistent liquidity, predictable 0.3–0.8% micro swings
+  SOLUSDT    — active, frequent momentum moves, good for fast entries
+  BNBUSDT    — always liquid on Binance, lower fee if holding BNB
+
+====================================================
+  SECTION 8 — README & SETUP INSTRUCTIONS
+====================================================
+
+Generate a complete README.md that includes:
+
+  1. Prerequisites: Python 3.10+, pip, Binance account
+  2. How to create a Binance API key with ONLY these permissions enabled:
+       - Enable Reading
+       - Enable Spot & Margin Trading
+       - Disable everything else (especially Withdrawals — NEVER enable)
+       - Restrict access to your IP address
+  3. Installation:
+       git clone ...
+       cd scalper_bot
+       pip install -r requirements.txt
+       cp .env.example .env
+       # add your API_KEY and API_SECRET to .env
+  4. How to run in paper trade mode first:
+       Set DRY_RUN = True in config.py
+       python trader.py
+       Run for at least 24 hours and review trades.csv before going live
+  5. How to go live:
+       Set DRY_RUN = False
+       Start with TRADE_SIZE_USDT = 5 and MAX_BUDGET_USDT = 10
+       Monitor the first 10 trades manually
+  6. How to read trades.csv and calculate performance
+
+====================================================
+  IMPORTANT NOTES FOR THE DEVELOPER
+====================================================
+
+- Write clean, well-commented Python code with type hints
+- Each module should be independently testable
+- Add a test_dry_run.py script that runs 5 simulated trades and verifies P&L math
+- Never print or log API_KEY or API_SECRET anywhere
+- The bot must handle Binance WebSocket disconnections gracefully and auto-reconnect
+- All monetary values must be rounded to 6 decimal places in calculations
+- Use asyncio.run(main()) as the entry point in trader.py
+
+====================================================
+  END OF PROMPT
+====================================================

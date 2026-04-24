@@ -1,0 +1,13 @@
+/.claude
+/.vscode
+/__pycache__
+
+# Secrets
+.env
+
+# Runtime output
+scalper.log
+trades.csv
+
+# Python cache
+*.pyc
